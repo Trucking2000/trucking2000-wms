@@ -2877,34 +2877,35 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
     const hand=(r.handlingFee||0)*Math.max(plts,1);
     if(hand>0){
       const key=`OBH-${o.id}`;
-      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,desc:`Outbound handling — ${o.containerNo} (${plts} plt)`,qty:plts,rate:r.handlingFee,amount:hand});
+      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,so:o.t2so||"",desc:`Outbound handling — ${o.containerNo} (${plts} plt)`,qty:plts,rate:r.handlingFee,amount:hand});
     }
     if(r.shippingFee>0){
       const key=`OBS-${o.id}`;
-      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,desc:`Shipping fee — ${o.containerNo}`,qty:1,rate:r.shippingFee,amount:r.shippingFee});
+      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,so:o.t2so||"",desc:`Shipping fee — ${o.containerNo}`,qty:1,rate:r.shippingFee,amount:r.shippingFee});
     }
     // Document fee — one per outbound shipment
     if(r.documentFee>0){
       const key=`DOC-${o.id}`;
-      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,desc:`Document fee — ${o.containerNo}`,qty:1,rate:r.documentFee,amount:r.documentFee});
+      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,so:o.t2so||"",desc:`Document fee — ${o.containerNo}`,qty:1,rate:r.documentFee,amount:r.documentFee});
     }
     // MKT (market-rate) shipping fee entered on the order itself
     const mkt=Number(o.mktShipFee||0);
     if(mkt>0){
       const key=`MKT-${o.id}`;
-      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,desc:`MKT shipping — ${o.containerNo} (${o.shipMode||""})`,qty:1,rate:mkt,amount:mkt});
+      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Outbound",date:o.shippedDate,container:o.containerNo,so:o.t2so||"",desc:`MKT shipping — ${o.containerNo} (${o.shipMode||""})`,qty:1,rate:mkt,amount:mkt});
     }
     // Extra service charges entered on the order (airbag, labeling, etc.)
     (o.serviceLines||[]).forEach((sl,idx)=>{
       const amt=Number(sl.qty||0)*Number(sl.unitPrice||0);
       if(amt<=0)return;
       const key=`SVC-${o.id}-${idx}`;
-      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Service",date:o.shippedDate,container:o.containerNo,desc:`${sl.desc} — ${o.containerNo}`,qty:sl.qty,rate:sl.unitPrice,amount:amt});
+      if(!billedKeys.has(key))charges.push({key,customerId:o.customerId,group:"Service",date:o.shippedDate,container:o.containerNo,so:o.t2so||"",desc:`${sl.desc} — ${o.containerNo}`,qty:sl.qty,rate:sl.unitPrice,amount:amt});
     });
   });
 
-  const filtered=charges.filter(c=>(!filterCust||c.customerId===filterCust)&&(!searchC||(c.container||"").toLowerCase().includes(searchC.toLowerCase())));
-  const invFiltered=invoices.filter(inv=>(!filterCust||inv.customerId===filterCust)&&(!searchC||inv.id.toLowerCase().includes(searchC.toLowerCase())||inv.lines.some(l=>(l.desc||"").toLowerCase().includes(searchC.toLowerCase()))));
+  const sq=(searchC||"").toLowerCase();
+  const filtered=charges.filter(c=>(!filterCust||c.customerId===filterCust)&&(!searchC||(c.container||"").toLowerCase().includes(sq)||(c.so||"").toLowerCase().includes(sq)));
+  const invFiltered=invoices.filter(inv=>(!filterCust||inv.customerId===filterCust)&&(!searchC||inv.id.toLowerCase().includes(sq)||inv.lines.some(l=>(l.desc||"").toLowerCase().includes(sq)||(l.container||"").toLowerCase().includes(sq)||(l.so||"").toLowerCase().includes(sq))));
   const selectedCharges=filtered.filter(c=>sel[c.key]);
   const selTotal=selectedCharges.reduce((a,c)=>a+c.amount,0);
 
@@ -2916,7 +2917,7 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
     selectedCharges.forEach(c=>{(byCust[c.customerId]=byCust[c.customerId]||[]).push(c);});
     const newInvoices=Object.keys(byCust).map(cid=>{
       const c=cust(cid);
-      const lines=byCust[cid].map(x=>({key:x.key,group:x.group,desc:x.desc,qty:x.qty,rate:x.rate,amount:x.amount,container:x.container||"",storageThrough:x.storageThrough||""}));
+      const lines=byCust[cid].map(x=>({key:x.key,group:x.group,desc:x.desc,qty:x.qty,rate:x.rate,amount:x.amount,container:x.container||"",so:x.so||"",storageThrough:x.storageThrough||""}));
       const subtotal=lines.reduce((a,l)=>a+l.amount,0);
       const issue=today.toISOString().split("T")[0];
       const due=dFwd(termDays(c?.billingTerms));
@@ -2931,10 +2932,11 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
   const delInvoice=(id)=>{ if(window.confirm("Delete invoice "+id+"? Charges become billable again."))setInvoices(p=>p.filter(i=>i.id!==id)); };
   const printInvoice=(inv)=>{
     const c=cust(inv.customerId);
-    const rows=inv.lines.map(l=>`<tr><td style="padding:6px 10px;border-bottom:1px solid #ddd">${l.group}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;font-family:monospace">${l.container||"-"}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd">${l.desc}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;text-align:right">${money(l.amount)}</td></tr>`).join("");
+    const rows=inv.lines.map(l=>`<tr><td style="padding:6px 10px;border-bottom:1px solid #ddd">${l.group}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;font-family:monospace">${l.container||"-"}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;font-family:monospace">${l.so||"-"}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd">${l.desc}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;text-align:right">${money(l.amount)}</td></tr>`).join("");
     const conts=[...new Set((inv.lines||[]).map(l=>l.container).filter(Boolean))];
+    const sos=[...new Set((inv.lines||[]).map(l=>l.so).filter(Boolean))];
     const w=window.open("","_blank");
-    if(w){w.document.write(`<div style="font-family:Arial;padding:40px;max-width:750px"><h1 style="color:#b8860b">INVOICE ${inv.id}</h1><p><b>${c?.name||""}</b><br>${c?.address||""}<br>${c?.email||""}</p><p>Issued: ${fmtD(inv.issueDate)} · Due: ${fmtD(inv.dueDate)} · Terms: ${inv.terms}</p>${conts.length?`<p style="font-size:13px;color:#555"><b>Container(s):</b> ${conts.join(", ")}</p>`:""}<table style="width:100%;border-collapse:collapse;margin-top:20px"><tr style="background:#f0f0f0"><th style="padding:8px 10px;text-align:left">Type</th><th style="padding:8px 10px;text-align:left">Container</th><th style="padding:8px 10px;text-align:left">Description</th><th style="padding:8px 10px;text-align:right">Amount</th></tr>${rows}<tr><td colspan="3" style="padding:10px;text-align:right;font-weight:bold;font-size:18px">TOTAL</td><td style="padding:10px;text-align:right;font-weight:bold;font-size:18px">${money(inv.total)}</td></tr></table></div>`);setTimeout(()=>w.print&&w.print(),300);}
+    if(w){w.document.write(`<div style="font-family:Arial;padding:40px;max-width:750px"><h1 style="color:#b8860b">INVOICE ${inv.id}</h1><p><b>${c?.name||""}</b><br>${c?.address||""}<br>${c?.email||""}</p><p>Issued: ${fmtD(inv.issueDate)} · Due: ${fmtD(inv.dueDate)} · Terms: ${inv.terms}</p>${conts.length?`<p style="font-size:13px;color:#555"><b>Container(s):</b> ${conts.join(", ")}</p>`:""}${sos.length?`<p style="font-size:13px;color:#555"><b>SO #(s):</b> ${sos.join(", ")}</p>`:""}<table style="width:100%;border-collapse:collapse;margin-top:20px"><tr style="background:#f0f0f0"><th style="padding:8px 10px;text-align:left">Type</th><th style="padding:8px 10px;text-align:left">Container</th><th style="padding:8px 10px;text-align:left">SO #</th><th style="padding:8px 10px;text-align:left">Description</th><th style="padding:8px 10px;text-align:right">Amount</th></tr>${rows}<tr><td colspan="4" style="padding:10px;text-align:right;font-weight:bold;font-size:18px">TOTAL</td><td style="padding:10px;text-align:right;font-weight:bold;font-size:18px">${money(inv.total)}</td></tr></table></div>`);setTimeout(()=>w.print&&w.print(),300);}
   };
 
   const GROUP_COLOR={Receiving:"blue",Transload:"purple",Storage:"amber",Outbound:"orange",Service:"teal"};
@@ -2972,8 +2974,8 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
                 <input type="date" value={billThrough} onChange={e=>{setBillThrough(e.target.value);setSel({});}} style={{...s.input,width:150,padding:"5px 8px"}}/>
               </div>
               <select value={filterCust} onChange={e=>{setFilterCust(e.target.value);setSel({});}} style={{...s.input,width:150}}><option value="">All Customers</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
-              <input value={searchC} onChange={e=>setSearchC(e.target.value)} placeholder="Search container #" style={{...s.input,width:170}}/>
-              <Btn sm v="ghost" onClick={()=>exportExcel("unbilled_charges.xls","Unbilled",filtered.map(c=>({Type:c.group,Date:c.date,Customer:cust(c.customerId)?.name,Container:c.container,Description:c.desc,Qty:c.qty,Rate:c.rate,Amount:c.amount})))} style={{color:C.green,borderColor:C.green+"55"}}>Excel</Btn>
+              <input value={searchC} onChange={e=>setSearchC(e.target.value)} placeholder="Search container # / SO#" style={{...s.input,width:190}}/>
+              <Btn sm v="ghost" onClick={()=>exportExcel("unbilled_charges.xls","Unbilled",filtered.map(c=>({Type:c.group,Date:c.date,Customer:cust(c.customerId)?.name,Container:c.container,SO:c.so||"",Description:c.desc,Qty:c.qty,Rate:c.rate,Amount:c.amount})))} style={{color:C.green,borderColor:C.green+"55"}}>Excel</Btn>
               <Btn sm v="ghost" onClick={()=>{const all={};filtered.forEach(c=>all[c.key]=true);setSel(all);}}>Select All</Btn>
               <Btn sm v="ghost" onClick={()=>setSel({})}>Clear</Btn>
               {mayAdd&&<Btn sm v="primary" onClick={()=>setPreview(true)} style={{opacity:selectedCharges.length?1:0.5}}>Create Invoice ({selectedCharges.length}) · {money(selTotal)}</Btn>}
@@ -2981,7 +2983,7 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
           </div>
           <div style={{overflowX:"auto"}}>
             <table style={{width:"100%",borderCollapse:"collapse",minWidth:900}}>
-              <thead><tr style={{background:C.bg}}>{["","Type","Date","Customer","Container","Description","Qty","Rate","Amount"].map(h=><th key={h} style={s.th}>{h}</th>)}</tr></thead>
+              <thead><tr style={{background:C.bg}}>{["","Type","Date","Customer","Container","SO #","Description","Qty","Rate","Amount"].map(h=><th key={h} style={s.th}>{h}</th>)}</tr></thead>
               <tbody>
                 {filtered.map((c,i)=>(
                   <tr key={c.key} style={{background:sel[c.key]?C.amberD:(i%2?C.bg+"66":"transparent")}}>
@@ -2990,6 +2992,7 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
                     <td style={{...s.td,fontSize:11,color:C.muted}}>{fmtD(c.date)}</td>
                     <td style={{...s.td,fontWeight:700}}>{cust(c.customerId)?.name}</td>
                     <td style={{...s.td,fontFamily:"monospace",color:C.amber,fontSize:11.5}}>{c.container}</td>
+                    <td style={{...s.td,fontFamily:"monospace",color:C.teal,fontSize:11.5}}>{c.so||"-"}</td>
                     <td style={{...s.td,fontSize:12}}>{c.desc}</td>
                     <td style={{...s.td,color:C.muted}}>{c.qty}</td>
                     <td style={{...s.td,fontSize:11,color:C.muted}}>{money(c.rate)}</td>
@@ -3009,19 +3012,20 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
             <div style={{fontWeight:800,fontSize:16,color:C.white}}>Invoices</div>
             <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
               <select value={filterCust} onChange={e=>setFilterCust(e.target.value)} style={{...s.input,width:150}}><option value="">All Customers</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
-              <input value={searchC} onChange={e=>setSearchC(e.target.value)} placeholder="Search container / invoice #" style={{...s.input,width:190}}/>
-              <Btn sm v="ghost" onClick={()=>exportExcel("invoices.xls","Invoices",invFiltered.map(i=>({Invoice:i.id,Customer:cust(i.customerId)?.name,Containers:[...new Set((i.lines||[]).map(l=>l.container).filter(Boolean))].join(", "),Issued:i.issueDate,Due:i.dueDate,Terms:i.terms,Lines:i.lines.length,Total:i.total,Status:i.status})))} style={{color:C.green,borderColor:C.green+"55"}}>Export Excel</Btn>
+              <input value={searchC} onChange={e=>setSearchC(e.target.value)} placeholder="Search container / SO# / invoice #" style={{...s.input,width:220}}/>
+              <Btn sm v="ghost" onClick={()=>exportExcel("invoices.xls","Invoices",invFiltered.map(i=>({Invoice:i.id,Customer:cust(i.customerId)?.name,Containers:[...new Set((i.lines||[]).map(l=>l.container).filter(Boolean))].join(", "),SO:[...new Set((i.lines||[]).map(l=>l.so).filter(Boolean))].join(", "),Issued:i.issueDate,Due:i.dueDate,Terms:i.terms,Lines:i.lines.length,Total:i.total,Status:i.status})))} style={{color:C.green,borderColor:C.green+"55"}}>Export Excel</Btn>
             </div>
           </div>
           <div style={{overflowX:"auto"}}>
             <table style={{width:"100%",borderCollapse:"collapse",minWidth:900}}>
-              <thead><tr style={{background:C.bg}}>{["Invoice #","Customer","Containers","Issued","Due","Terms","Lines","Total","Status","Actions"].map(h=><th key={h} style={s.th}>{h}</th>)}</tr></thead>
+              <thead><tr style={{background:C.bg}}>{["Invoice #","Customer","Containers","SO #","Issued","Due","Terms","Lines","Total","Status","Actions"].map(h=><th key={h} style={s.th}>{h}</th>)}</tr></thead>
               <tbody>
-                {invFiltered.map((inv,i)=>{const invConts=[...new Set((inv.lines||[]).map(l=>l.container).filter(Boolean))];return(
+                {invFiltered.map((inv,i)=>{const invConts=[...new Set((inv.lines||[]).map(l=>l.container).filter(Boolean))];const invSOs=[...new Set((inv.lines||[]).map(l=>l.so).filter(Boolean))];return(
                   <tr key={inv.id} style={{background:i%2?C.bg+"66":"transparent"}}>
                     <td style={{...s.td,fontFamily:"monospace",color:C.amber,fontWeight:700}}>{inv.id}</td>
                     <td style={{...s.td,fontWeight:700}}>{cust(inv.customerId)?.name}</td>
                     <td style={{...s.td,fontSize:11,fontFamily:"monospace",color:C.teal,maxWidth:180}}>{invConts.length?invConts.join(", "):"-"}</td>
+                    <td style={{...s.td,fontSize:11,fontFamily:"monospace",color:C.teal,maxWidth:140}}>{invSOs.length?invSOs.join(", "):"-"}</td>
                     <td style={{...s.td,fontSize:11,color:C.muted}}>{fmtD(inv.issueDate)}</td>
                     <td style={{...s.td,fontSize:11,color:C.muted}}>{fmtD(inv.dueDate)}</td>
                     <td style={{...s.td,fontSize:11}}>{inv.terms}</td>
@@ -3085,11 +3089,12 @@ function BillingModule({orders,ledger,customers,invoices,setInvoices,isAdmin,per
             </div>
           </div>
           <table style={{width:"100%",borderCollapse:"collapse",marginBottom:16}}>
-            <thead><tr style={{background:C.bg}}>{["Type","Container","Description","Qty","Rate","Amount"].map(h=><th key={h} style={s.th}>{h}</th>)}</tr></thead>
+            <thead><tr style={{background:C.bg}}>{["Type","Container","SO #","Description","Qty","Rate","Amount"].map(h=><th key={h} style={s.th}>{h}</th>)}</tr></thead>
             <tbody>{viewInv.lines.map((l,i)=>(
               <tr key={i}>
                 <td style={s.td}><Tag label={l.group} color={GROUP_COLOR[l.group]||"slate"}/></td>
                 <td style={{...s.td,fontSize:11,fontFamily:"monospace",color:C.teal}}>{l.container||"-"}</td>
+                <td style={{...s.td,fontSize:11,fontFamily:"monospace",color:C.teal}}>{l.so||"-"}</td>
                 <td style={{...s.td,fontSize:12}}>{l.desc}</td>
                 <td style={{...s.td,color:C.muted}}>{l.qty}</td>
                 <td style={{...s.td,fontSize:11,color:C.muted}}>{money(l.rate)}</td>
