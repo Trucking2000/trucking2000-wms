@@ -251,7 +251,7 @@ function ltTag(lt){
 }
 function stTag(st){
   const m={
-    "Submitted":["blue","Submitted"],"Scheduled":["amber","Scheduled"],
+    "Draft":["slate","Draft"],"Submitted":["blue","Submitted"],"Scheduled":["amber","Scheduled"],
     "Received":["green","Received"],"Shipped":["green","Shipped"],
     "Awaiting Confirm":["orange","Awaiting"],"Confirmed":["teal","Confirmed"],
     "In Storage":["amber","In Storage"],"Partially Out":["teal","Partial Out"],
@@ -369,10 +369,11 @@ function exportExcel(filename, sheetName, rows){
 // ============================================================
 // INBOUND MODULE
 // ============================================================
-function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logActivity,setLedger,ledger=[],invoices=[],templates=[],setTemplates}){
+function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logActivity,setLedger,ledger=[],invoices=[],templates=[],setTemplates,currentUser=""}){
   const mayAdd=isAdmin||canAdd(perm);
   const mayEdit=isAdmin||canEdit(perm);
   const mayFull=isAdmin||canDelete(perm);
+  const[filterStatus,setFilterStatus]=useState(""); // "" = open (Draft+Submitted+Scheduled); or a specific status
   const inTemplates=templates.filter(t=>t.type==="IN");
   const[tplModal,setTplModal]=useState(false);
   const[filterWh,setFilterWh]=useState("");
@@ -392,8 +393,10 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
   const[sel,setSel]=useState({});                  // container key -> true (multi-container receive)
   const[attView,setAttView]=useState(null);        // {ledgerId,containerNo,files,comment}
 
-  // "Show Received" lists every received order; otherwise show the open ones.
-  const inbound=orders.filter(o=>o.type==="IN"&&o.status!=="Cancelled"&&(showReceived?o.status==="Received":o.status!=="Received"));
+  // Base = every non-cancelled inbound. The visible list is driven by the status
+  // filter when one is chosen, otherwise by the "Show Received" toggle.
+  const base=orders.filter(o=>o.type==="IN"&&o.status!=="Cancelled");
+  const inbound=base.filter(o=>filterStatus?o.status===filterStatus:(showReceived?o.status==="Received":o.status!=="Received"));
   const filtered=inbound.filter(o=>
     (!filterWh||o.warehouseCode===filterWh)&&
     (!filterCust||o.customerId===filterCust)&&
@@ -402,13 +405,25 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
   const cust=(id)=>customers.find(c=>c.id===id);
   // an inbound is locked from editing if its ledger entry has any outbound movements
   const hasRelatedOut=(o)=>{ if(!o.ledgerId)return false; const l=ledger.find(x=>x.id===o.ledgerId); return !!(l&&l.movements&&l.movements.length>0); };
-  const openInbound=inbound.filter(o=>o.status!=="Received");
+  const drafts=base.filter(o=>o.status==="Draft").length;
+  const openInbound=base.filter(o=>o.status!=="Received");
   const totalInbound=openInbound.length;
-  const awaiting=inbound.filter(o=>o.status==="Submitted").length;
-  const scheduled=inbound.filter(o=>o.status==="Scheduled").length;
+  const awaiting=base.filter(o=>o.status==="Submitted").length;
+  const scheduled=base.filter(o=>o.status==="Scheduled").length;
 
   const needsPallets=(lt)=>{const t=(lt||"").toLowerCase();return t.includes("f2p")||t.includes("p2p")||t.includes("f2f")||t.includes("floor")||t.includes("pallet");};
-  const save=()=>{
+  const todayStr=()=>today.toISOString().split("T")[0];
+  // Soft "second operator" audit check: a draft is meant to be reviewed by
+  // someone other than the person who keyed it in. If the submitter is the same
+  // person, warn (but allow override, so a one-person shift isn't blocked).
+  const auditOk=(o)=>{
+    if(o.createdBy&&currentUser&&o.createdBy===currentUser)
+      return window.confirm(`This draft was keyed in by you (${currentUser}). It's meant to be reviewed by a second operator before going to the warehouse.\n\nSubmit to warehouse anyway?`);
+    return true;
+  };
+  // targetStatus: "Draft" or "Submitted" when creating; for edit, pass "Submitted"
+  // to save & submit a draft, or omit to keep the current status.
+  const save=(targetStatus)=>{
     if(!form.customerId){alert("Customer is required.");return;}
     const c=cust(form.customerId);
     if(!hasValidRateSheet(c)){alert("Cannot create order: "+(c?.name||"this customer")+" has no active/valid rate sheet. Add or renew a quote sheet in Customers → Rate Card first.");return;}
@@ -423,29 +438,51 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
       if(badPlt){alert("Pallets are required for "+(badPlt.loadingType||"this loading type")+" (container "+badPlt.containerNo+"). Enter the pallet count.");return;}
       const noPo=valid.find(l=>!(l.ttsPo&&String(l.ttsPo).trim()));
       if(noPo){alert("T2 PO# is required (container "+noPo.containerNo+").");return;}
+      const st=targetStatus==="Submitted"?"Submitted":"Draft";
       const batch="B"+uid();
       const newOrders=valid.map(l=>({
         type:"IN",submitted:form.submitted,eta:form.eta,etd:"",customerId:form.customerId,project:form.project,warehouseCode:form.warehouseCode,
         containerNo:l.containerNo,cntrSize:l.cntrSize,loadingType:l.loadingType,sku:l.sku,description:l.description,
         plts:Number(l.plts||0),units:Number(l.units||0),reference:l.reference,ttsPo:l.ttsPo,notes:form.notes,
-        status:"Submitted",shipMode:"",carrierId:"",docCount:0,confirmedDate:"",receivedDate:"",shippedDate:"",
+        status:st,createdBy:currentUser,draftDate:todayStr(),submittedBy:st==="Submitted"?currentUser:"",submittedDate:st==="Submitted"?todayStr():"",
+        shipMode:"",carrierId:"",docCount:0,confirmedDate:"",receivedDate:"",shippedDate:"",
         id:"O"+uid(),batchId:batch
       }));
       setOrders(p=>[...newOrders,...p]);
-      logActivity("IN order created",valid.length>1?valid.length+" line items · "+valid.map(l=>l.containerNo).join(", "):valid[0].containerNo,form.customerId,form.warehouseCode);
+      logActivity(st==="Submitted"?"IN created & submitted":"IN draft saved",valid.length>1?valid.length+" line items · "+valid.map(l=>l.containerNo).join(", "):valid[0].containerNo,form.customerId,form.warehouseCode);
     } else {
       if(!form.warehouseCode){alert("Location (warehouse) is required.");return;}
       if(needsPallets(form.loadingType)&&!(Number(form.plts)>0)){alert("Pallets are required for "+(form.loadingType||"this loading type")+".");return;}
+      // Saving & submitting a draft from the edit window: run the audit check.
+      const submitting=targetStatus==="Submitted"&&form.status==="Draft";
+      if(submitting&&!auditOk(form))return;
       // T2 PO# is required only when creating a NEW shipment, not when editing an
       // existing one — so old records without a PO# can still be edited freely.
-      const updated={...form,plts:Number(form.plts||0),units:Number(form.units||0)};
+      const updated={...form,plts:Number(form.plts||0),units:Number(form.units||0),
+        ...(submitting?{status:"Submitted",submittedBy:currentUser,submittedDate:todayStr()}:{})};
       setOrders(p=>p.map(o=>o.id===form.id?updated:o));
+      if(submitting)logActivity("IN submitted to warehouse",updated.containerNo,updated.customerId,updated.warehouseCode);
       if(updated.status==="Received"&&updated.ledgerId){
         setLedger(p=>p.map(l=>l.id===updated.ledgerId?{...l,customerId:updated.customerId,project:updated.project,warehouseCode:updated.warehouseCode,containerNo:updated.containerNo,sku:updated.sku,description:updated.description,inPlts:Number(updated.plts||0),inUnits:Number(updated.units||0)}:l));
         logActivity("IN corrected (admin)",updated.containerNo,updated.customerId,updated.warehouseCode);
       }
     }
     setModal(null);
+  };
+  // Submit a draft to the warehouse (Draft -> Submitted). Warehouse can then Confirm/Receive.
+  const submitToWhs=(o)=>{
+    if(!auditOk(o))return;
+    setOrders(p=>p.map(x=>x.id===o.id?{...x,status:"Submitted",submittedBy:currentUser,submittedDate:todayStr()}:x));
+    logActivity("IN submitted to warehouse",o.containerNo,o.customerId,o.warehouseCode);
+  };
+  const submitGroupToWhs=(rows)=>{
+    const d=rows.filter(x=>x.status==="Draft");
+    if(d.length===0)return;
+    const allMine=d.every(x=>x.createdBy&&currentUser&&x.createdBy===currentUser);
+    if(allMine&&!window.confirm(`These drafts were keyed in by you (${currentUser}). They're meant to be reviewed by a second operator before going to the warehouse.\n\nSubmit to warehouse anyway?`))return;
+    const ids=new Set(d.map(x=>x.id));
+    setOrders(p=>p.map(x=>ids.has(x.id)?{...x,status:"Submitted",submittedBy:currentUser,submittedDate:todayStr()}:x));
+    logActivity("IN submitted to warehouse",d.length>1?d.length+" line items · "+d[0].containerNo:d[0].containerNo,d[0].customerId,d[0].warehouseCode);
   };
   const confirmOrder=(o)=>{
     setOrders(p=>p.map(x=>x.id===o.id?{...x,status:"Scheduled",confirmedDate:today.toISOString().split("T")[0]}:x));
@@ -655,19 +692,27 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
   return(
     <div style={{display:"flex",flexDirection:"column",gap:18}}>
       <div style={{display:"flex",gap:14,flexWrap:"wrap"}}>
-        <KPI label="Total Inbound" value={totalInbound} color={C.blue}/>
-        <KPI label="Awaiting Confirm" value={awaiting} color={C.orange}/>
-        <KPI label="Scheduled" value={scheduled} color={C.amber}/>
+        <KPI label="Total Inbound" value={totalInbound} color={C.blue} active={!filterStatus&&!showReceived} onClick={()=>{setFilterStatus("");setShowReceived(false);}}/>
+        <KPI label="Drafts" value={drafts} color={C.muted} sub="awaiting audit" active={filterStatus==="Draft"} onClick={()=>setFilterStatus(filterStatus==="Draft"?"":"Draft")}/>
+        <KPI label="Awaiting Confirm" value={awaiting} color={C.orange} active={filterStatus==="Submitted"} onClick={()=>setFilterStatus(filterStatus==="Submitted"?"":"Submitted")}/>
+        <KPI label="Scheduled" value={scheduled} color={C.amber} active={filterStatus==="Scheduled"} onClick={()=>setFilterStatus(filterStatus==="Scheduled"?"":"Scheduled")}/>
       </div>
 
       <div style={{...s.card,padding:0,overflow:"hidden"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:12,padding:"16px 20px",borderBottom:`1px solid ${C.border}`}}>
           <div>
             <div style={{fontWeight:800,fontSize:16,color:C.white}}>Inbound Orders</div>
-            <div style={{fontSize:12,color:C.muted,marginTop:2}}>{showReceived?"Received only":"Submitted & Scheduled"}</div>
+            <div style={{fontSize:12,color:C.muted,marginTop:2}}>{filterStatus?filterStatus+" only":(showReceived?"Received only":"Draft, Submitted & Scheduled")}</div>
           </div>
           <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
-            {mayFull&&<label style={{display:"flex",alignItems:"center",gap:5,fontSize:12,color:showReceived?C.amber:C.muted,cursor:"pointer"}}><input type="checkbox" checked={showReceived} onChange={e=>setShowReceived(e.target.checked)}/>Show Received</label>}
+            <select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)} style={{...s.input,width:160,color:filterStatus?C.amber:C.muted}} title="Filter by status">
+              <option value="">{showReceived?"All Received":"All Open"}</option>
+              <option value="Draft">Draft</option>
+              <option value="Submitted">Submitted (Awaiting Confirm)</option>
+              <option value="Scheduled">Scheduled</option>
+              <option value="Received">Received</option>
+            </select>
+            {mayFull&&!filterStatus&&<label style={{display:"flex",alignItems:"center",gap:5,fontSize:12,color:showReceived?C.amber:C.muted,cursor:"pointer"}}><input type="checkbox" checked={showReceived} onChange={e=>setShowReceived(e.target.checked)}/>Show Received</label>}
             <select value={filterWh} onChange={e=>setFilterWh(e.target.value)} style={{...s.input,width:160}}><option value="">All Warehouses</option>{warehouses.map(w=><option key={w.id} value={w.code}>{w.code}</option>)}</select>
             <select value={filterCust} onChange={e=>setFilterCust(e.target.value)} style={{...s.input,width:150}}><option value="">All Customers</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
             <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="SKU / Container / PO# / Ref" style={{...s.input,width:200}}/>
@@ -690,6 +735,8 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                   const rows=g.rows; const o0=rows[0]; const multi=rows.length>1;
                   const allSub=rows.every(x=>x.status==="Submitted");
                   const allSched=rows.every(x=>x.status==="Scheduled");
+                  const allDraft=rows.every(x=>x.status==="Draft");
+                  const anyDraft=rows.some(x=>x.status==="Draft");
                   const anySub=rows.some(x=>x.status==="Submitted");
                   const anySched=rows.some(x=>x.status==="Scheduled");
                   const anyOpen=rows.some(x=>x.status!=="Received");
@@ -711,9 +758,10 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                           <td style={{...s.td,fontWeight:800,color:C.teal}}>{sumPlts}</td>
                           <td style={{...s.td,fontWeight:800}}>{num(sumUnits)}</td>
                           <td style={s.td}></td><td style={s.td}></td>
-                          <td style={s.td}>{allSub?stTag("Submitted"):allSched?stTag("Scheduled"):rows.every(x=>x.status==="Received")?stTag("Received"):<Tag label="Mixed" color="orange"/>}</td>
+                          <td style={s.td}>{allDraft?stTag("Draft"):allSub?stTag("Submitted"):allSched?stTag("Scheduled"):rows.every(x=>x.status==="Received")?stTag("Received"):<Tag label="Mixed" color="orange"/>}</td>
                           <td style={s.td}>
                             <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
+                              {anyDraft&&mayAdd&&<Btn sm v="success" onClick={()=>submitGroupToWhs(rows)}>Submit All to WHS</Btn>}
                               {anySub&&mayAdd&&<Btn sm v="primary" onClick={()=>confirmGroup(rows)}>Confirm All</Btn>}
                               {anySched&&mayAdd&&<Btn sm v="ghost" onClick={()=>unconfirmGroup(rows)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Confirm</Btn>}
                               {anySched&&mayAdd&&<Btn sm v="success" onClick={()=>openReceive(rows)}>Receive All</Btn>}
@@ -740,7 +788,9 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                           <td style={{...s.td,fontSize:11,fontFamily:"monospace"}}>{o.ttsPo||"-"}</td>
                           <td style={s.td}>{stTag(o.status)}</td>
                           <td style={s.td}>
-                            <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
+                            <div style={{display:"flex",gap:4,flexWrap:"wrap",alignItems:"center"}}>
+                              {o.status==="Draft"&&o.createdBy&&<Tag label={"✎ "+o.createdBy} color="slate"/>}
+                              {!multi&&o.status==="Draft"&&mayAdd&&<Btn sm v="success" onClick={()=>submitToWhs(o)}>Submit to WHS</Btn>}
                               {!multi&&o.status==="Submitted"&&mayAdd&&<Btn sm v="primary" onClick={()=>confirmOrder(o)}>Confirm</Btn>}
                               {!multi&&o.status==="Scheduled"&&mayAdd&&<Btn sm v="ghost" onClick={()=>unconfirmOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Confirm</Btn>}
                               {!multi&&o.status==="Scheduled"&&mayAdd&&<Btn sm v="success" onClick={()=>openReceive([o])}>Receive</Btn>}
@@ -817,7 +867,17 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
               <TI label="T2 PO# *" value={form.ttsPo} onChange={e=>setForm(f=>({...f,ttsPo:e.target.value}))}/>
             </div>
           )}
-          <div style={{display:"flex",gap:8}}><Btn v="primary" onClick={save}>Save Order</Btn><Btn v="ghost" onClick={saveAsTemplate} style={{color:C.teal,borderColor:C.teal+"55"}}>Save as Template</Btn><Btn onClick={()=>setModal(null)}>Cancel</Btn></div>
+          <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+            {modal==="add"?<>
+              <Btn v="primary" onClick={()=>save("Draft")}>Save as Draft</Btn>
+              <Btn v="success" onClick={()=>save("Submitted")}>Save &amp; Submit to WHS</Btn>
+            </>:<>
+              <Btn v="primary" onClick={()=>save()}>Save Changes</Btn>
+              {form.status==="Draft"&&<Btn v="success" onClick={()=>save("Submitted")}>Save &amp; Submit to WHS</Btn>}
+            </>}
+            <Btn v="ghost" onClick={saveAsTemplate} style={{color:C.teal,borderColor:C.teal+"55"}}>Save as Template</Btn>
+            <Btn onClick={()=>setModal(null)}>Cancel</Btn>
+          </div>
         </Modal>
       )}
 
@@ -1626,15 +1686,15 @@ function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedg
           </div>
           );})()}
 
-          {!multiMode&&(
+          {(
           <>
-            <div style={s.sec}>Ship To (prints on BOL)</div>
+            <div style={s.sec}>Ship To (prints on BOL){multiMode?" — shared by all selected items":""}</div>
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:12,marginBottom:16}}>
               <TI label="Ship To Name" value={form.shipToName} onChange={e=>setForm(f=>({...f,shipToName:e.target.value}))} placeholder="(blank = customer name)"/>
               <TI label="Ship To Address" value={form.shipToAddress} onChange={e=>setForm(f=>({...f,shipToAddress:e.target.value}))}/>
               <TI label="City / State / Zip" value={form.shipToCityStateZip} onChange={e=>setForm(f=>({...f,shipToCityStateZip:e.target.value}))}/>
             </div>
-            <div style={s.sec}>Freight Charge Terms (prints on BOL)</div>
+            <div style={s.sec}>Freight Charge Terms (prints on BOL){multiMode?" — shared by all selected items":""}</div>
             <div style={{display:"flex",gap:16,marginBottom:12,flexWrap:"wrap"}}>
               {["Prepaid","Collect","3rd Party"].map(ft=>(
                 <label key={ft} style={{display:"flex",alignItems:"center",gap:6,fontSize:13,cursor:"pointer",color:form.freightTerms===ft?C.amber:C.muted,fontWeight:form.freightTerms===ft?700:400}}>
@@ -3502,7 +3562,7 @@ function WMSApp({initial, onSave, cloudStatus, onReload}){
           <div style={{...s.card,textAlign:"center",padding:"50px",color:C.muted}}>You don't have access to this section. Contact your administrator.</div>
         )}
         {tab==="dashboard"&&canView(permOf("dashboard"))&&<Dashboard orders={scopedOrders} ledger={scopedLedger} customers={customers} invoices={invoices} activity={activity} warehouses={scopedWarehouses} setTab={setTab}/>}
-        {tab==="inbound"&&canView(permOf("inbound"))&&<Inbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} isAdmin={isAdmin} perm={permOf("inbound")} logActivity={logActivity} setLedger={setLedger} ledger={scopedLedger} invoices={invoices} templates={templates} setTemplates={setTemplates}/>}
+        {tab==="inbound"&&canView(permOf("inbound"))&&<Inbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} isAdmin={isAdmin} perm={permOf("inbound")} logActivity={logActivity} setLedger={setLedger} ledger={scopedLedger} invoices={invoices} templates={templates} setTemplates={setTemplates} currentUser={session.name||session.username}/>}
         {tab==="outbound"&&canView(permOf("outbound"))&&<Outbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} carriers={carriers} ledger={scopedLedger} setLedger={setLedger} isAdmin={isAdmin} perm={permOf("outbound")} role={session.role} logActivity={logActivity} invoices={invoices} templates={templates} setTemplates={setTemplates}/>}
         {tab==="history"&&canView(permOf("history"))&&<History orders={scopedOrders} customers={customers} warehouses={scopedWarehouses}/>}
         {tab==="inventory"&&canView(permOf("inventory"))&&<InventoryLedger ledger={scopedLedger} setLedger={setLedger} orders={orders} customers={customers} warehouses={scopedWarehouses} isAdmin={isAdmin} perm={permOf("inventory")} logActivity={logActivity}/>}
