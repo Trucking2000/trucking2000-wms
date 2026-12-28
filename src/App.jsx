@@ -212,6 +212,15 @@ const canView=(lvl)=>lvl&&lvl!=="none";
 const canAdd=(lvl)=>lvl==="add"||lvl==="addedit"||lvl==="full";
 const canEdit=(lvl)=>lvl==="addedit"||lvl==="full";
 const canDelete=(lvl)=>lvl==="full";
+// Per-action privileges for Inbound & Outbound. When an admin has ticked explicit
+// action checkboxes for a user they win; otherwise we fall back to the old level
+// so existing users behave exactly as before (edit→Add&Edit, void→Full, rest→Add).
+const ACTION_DEFS={
+  inbound:[["create","Create / Draft"],["submit","Submit to WHS"],["confirm","Confirm"],["receive","Receive"],["edit","Edit"],["void","Void / Undo"]],
+  outbound:[["create","Create"],["setFreight","Set Freight"],["ship","Ship"],["edit","Edit"],["void","Void / Undo"]],
+};
+const actionFallback=(key,lvl)=>key==="edit"?canEdit(lvl):key==="void"?canDelete(lvl):canAdd(lvl);
+const canAct=(isAdmin,actions,lvl,key)=>isAdmin?true:(actions&&typeof actions[key]==="boolean"?actions[key]:actionFallback(key,lvl));
 
 const INIT_USERS=[
   {id:"U001",username:"john",password:"john123",name:"John Lee",role:"staff",active:true,
@@ -369,10 +378,13 @@ function exportExcel(filename, sheetName, rows){
 // ============================================================
 // INBOUND MODULE
 // ============================================================
-function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logActivity,setLedger,ledger=[],invoices=[],templates=[],setTemplates,currentUser=""}){
+function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",actions,logActivity,setLedger,ledger=[],invoices=[],templates=[],setTemplates,currentUser=""}){
   const mayAdd=isAdmin||canAdd(perm);
   const mayEdit=isAdmin||canEdit(perm);
   const mayFull=isAdmin||canDelete(perm);
+  // Per-action privileges (fall back to the section level for older users)
+  const can=(k)=>canAct(isAdmin,actions,perm,k);
+  const mayCreate=can("create"),maySubmit=can("submit"),mayConfirm=can("confirm"),mayReceive=can("receive"),mayEditAct=can("edit"),mayVoid=can("void");
   const[filterStatus,setFilterStatus]=useState(""); // "" = open (Draft+Submitted+Scheduled); or a specific status
   const inTemplates=templates.filter(t=>t.type==="IN");
   const[tplModal,setTplModal]=useState(false);
@@ -411,7 +423,11 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
   const awaiting=base.filter(o=>o.status==="Submitted").length;
   const scheduled=base.filter(o=>o.status==="Scheduled").length;
 
-  const needsPallets=(lt)=>{const t=(lt||"").toLowerCase();return t.includes("f2p")||t.includes("p2p")||t.includes("f2f")||t.includes("floor")||t.includes("pallet");};
+  // Pallets are required only for palletized destinations (F2P, P2P). F2F (floor
+  // to floor) and Full Container carry no pallet count.
+  const needsPallets=(lt)=>{const t=(lt||"").toLowerCase();return t.includes("f2p")||t.includes("p2p");};
+  // F2F (floor to floor) ships loose, so Units is the required quantity instead.
+  const needsUnits=(lt)=>{const t=(lt||"").toLowerCase();return t.includes("f2f");};
   const todayStr=()=>today.toISOString().split("T")[0];
   // Soft "second operator" audit check: a draft is meant to be reviewed by
   // someone other than the person who keyed it in. If the submitter is the same
@@ -433,9 +449,12 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
       const lines=(form.lines&&form.lines.length?form.lines:[form]);
       const valid=lines.filter(l=>l.containerNo);
       if(valid.length===0){alert("Enter at least one line with a Container #.");return;}
-      // For F2F / F2P / P2P lines, pallets are required (> 0)
+      // For F2P / P2P lines, pallets are required (> 0)
       const badPlt=valid.find(l=>needsPallets(l.loadingType)&&!(Number(l.plts)>0));
       if(badPlt){alert("Pallets are required for "+(badPlt.loadingType||"this loading type")+" (container "+badPlt.containerNo+"). Enter the pallet count.");return;}
+      // For F2F lines, Units is the required quantity (entered, and not negative)
+      const badUnit=valid.find(l=>needsUnits(l.loadingType)&&(String(l.units).trim()===""||Number(l.units)<0||isNaN(Number(l.units))));
+      if(badUnit){alert("Units are required for "+(badUnit.loadingType||"F2F")+" (container "+badUnit.containerNo+") and cannot be negative.");return;}
       const noPo=valid.find(l=>!(l.ttsPo&&String(l.ttsPo).trim()));
       if(noPo){alert("T2 PO# is required (container "+noPo.containerNo+").");return;}
       const st=targetStatus==="Submitted"?"Submitted":"Draft";
@@ -453,6 +472,7 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
     } else {
       if(!form.warehouseCode){alert("Location (warehouse) is required.");return;}
       if(needsPallets(form.loadingType)&&!(Number(form.plts)>0)){alert("Pallets are required for "+(form.loadingType||"this loading type")+".");return;}
+      if(needsUnits(form.loadingType)&&(String(form.units).trim()===""||Number(form.units)<0||isNaN(Number(form.units)))){alert("Units are required for "+(form.loadingType||"F2F")+" and cannot be negative.");return;}
       // Saving & submitting a draft from the edit window: run the audit check.
       const submitting=targetStatus==="Submitted"&&form.status==="Draft";
       if(submitting&&!auditOk(form))return;
@@ -717,9 +737,9 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
             <select value={filterCust} onChange={e=>setFilterCust(e.target.value)} style={{...s.input,width:150}}><option value="">All Customers</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
             <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="SKU / Container / PO# / Ref" style={{...s.input,width:200}}/>
             <Btn sm v="ghost" onClick={()=>exportExcel("inbound.xls","Inbound",filtered.map(o=>({Submitted:o.submitted,ETA:o.eta,Customer:cust(o.customerId)?.name,Location:o.warehouseCode,Container:o.containerNo,Size:o.cntrSize,Loading_Type:o.loadingType,SKU:o.sku,Plts:o.plts,Units:o.units,Reference:o.reference,PO:o.ttsPo,Status:o.status})))} style={{color:C.green,borderColor:C.green+"55"}}>Export Excel</Btn>
-            {mayAdd&&(()=>{const keys=Object.keys(sel).filter(k=>sel[k]);const chosen=filtered.filter(o=>o.status==="Scheduled"&&keys.includes(o.containerNo+"|"+o.customerId+"|"+o.warehouseCode));const n=new Set(chosen.map(o=>o.containerNo)).size;return n>0?<Btn sm v="success" onClick={()=>openReceive(chosen)}>Receive Selected ({n})</Btn>:null;})()}
-            {mayAdd&&<Btn sm v="ghost" onClick={()=>setTplModal(true)} style={{color:C.teal,borderColor:C.teal+"55"}}>Templates ({inTemplates.length})</Btn>}
-            {mayAdd&&<Btn sm v="primary" onClick={()=>{setForm(empty);setModal("add");}}>+ New Inbound</Btn>}
+            {mayReceive&&(()=>{const keys=Object.keys(sel).filter(k=>sel[k]);const chosen=filtered.filter(o=>o.status==="Scheduled"&&keys.includes(o.containerNo+"|"+o.customerId+"|"+o.warehouseCode));const n=new Set(chosen.map(o=>o.containerNo)).size;return n>0?<Btn sm v="success" onClick={()=>openReceive(chosen)}>Receive Selected ({n})</Btn>:null;})()}
+            {mayCreate&&<Btn sm v="ghost" onClick={()=>setTplModal(true)} style={{color:C.teal,borderColor:C.teal+"55"}}>Templates ({inTemplates.length})</Btn>}
+            {mayCreate&&<Btn sm v="primary" onClick={()=>{setForm(empty);setModal("add");}}>+ New Inbound</Btn>}
           </div>
         </div>
         <div style={{overflowX:"auto"}}>
@@ -751,7 +771,7 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                           <td style={{...s.td,color:C.muted,fontSize:11.5}}>{fmtD(o0.eta)}</td>
                           <td style={{...s.td,fontWeight:700}}>{cust(o0.customerId)?.name}<div style={{fontSize:10,color:C.muted}}>{o0.project}</div></td>
                           <td style={{...s.td,fontSize:11,color:C.teal,fontFamily:"monospace"}}>{o0.warehouseCode}</td>
-                          <td style={{...s.td,fontFamily:"monospace",color:C.amber,fontWeight:800}}><div style={{display:"flex",alignItems:"center",gap:6}}>{anySched&&mayAdd&&<input type="checkbox" checked={!!sel[g.key]} onChange={e=>setSel(p=>({...p,[g.key]:e.target.checked}))} title="Select for batch receive"/>}<span>{o0.containerNo}</span></div><div style={{fontSize:10,color:C.muted,fontWeight:400}}>{rows.length} SKUs</div></td>
+                          <td style={{...s.td,fontFamily:"monospace",color:C.amber,fontWeight:800}}><div style={{display:"flex",alignItems:"center",gap:6}}>{anySched&&mayReceive&&<input type="checkbox" checked={!!sel[g.key]} onChange={e=>setSel(p=>({...p,[g.key]:e.target.checked}))} title="Select for batch receive"/>}<span>{o0.containerNo}</span></div><div style={{fontSize:10,color:C.muted,fontWeight:400}}>{rows.length} SKUs</div></td>
                           <td style={s.td}><Tag label={o0.cntrSize} color="blue"/></td>
                           <td style={{...s.td,fontSize:11}}>{ltTag(o0.loadingType)}</td>
                           <td style={{...s.td,fontSize:11,color:C.muted,fontStyle:"italic"}}>whole container</td>
@@ -761,13 +781,13 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                           <td style={s.td}>{allDraft?stTag("Draft"):allSub?stTag("Submitted"):allSched?stTag("Scheduled"):rows.every(x=>x.status==="Received")?stTag("Received"):<Tag label="Mixed" color="orange"/>}</td>
                           <td style={s.td}>
                             <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
-                              {anyDraft&&mayAdd&&<Btn sm v="success" onClick={()=>submitGroupToWhs(rows)}>Submit All to WHS</Btn>}
-                              {anySub&&mayAdd&&<Btn sm v="primary" onClick={()=>confirmGroup(rows)}>Confirm All</Btn>}
-                              {anySched&&mayAdd&&<Btn sm v="ghost" onClick={()=>unconfirmGroup(rows)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Confirm</Btn>}
-                              {anySched&&mayAdd&&<Btn sm v="success" onClick={()=>openReceive(rows)}>Receive All</Btn>}
+                              {anyDraft&&maySubmit&&<Btn sm v="success" onClick={()=>submitGroupToWhs(rows)}>Submit All to WHS</Btn>}
+                              {anySub&&mayConfirm&&<Btn sm v="primary" onClick={()=>confirmGroup(rows)}>Confirm All</Btn>}
+                              {anySched&&mayConfirm&&<Btn sm v="ghost" onClick={()=>unconfirmGroup(rows)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Confirm</Btn>}
+                              {anySched&&mayReceive&&<Btn sm v="success" onClick={()=>openReceive(rows)}>Receive All</Btn>}
                               {anySched&&<Btn sm v="ghost" onClick={()=>printPackingSlip(rows)} style={{color:C.blue,borderColor:C.blue+"55"}}>Packing Slip</Btn>}
                               {anySched&&<Btn sm v="ghost" onClick={()=>printPalletLabels(rows)} style={{color:C.purple,borderColor:C.purple+"55"}}>Pallet Labels</Btn>}
-                              {mayFull&&anyOpen&&<Btn sm v="danger" onClick={()=>voidGroup(rows)}>Void All</Btn>}
+                              {mayVoid&&anyOpen&&<Btn sm v="danger" onClick={()=>voidGroup(rows)}>Void All</Btn>}
                             </div>
                           </td>
                         </tr>
@@ -778,7 +798,7 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                           <td style={{...s.td,color:C.muted,fontSize:11.5}}>{multi?"":fmtD(o.eta)}</td>
                           <td style={{...s.td,fontWeight:700}}>{multi?"":<>{cust(o.customerId)?.name}<div style={{fontSize:10,color:C.muted}}>{o.project}</div></>}</td>
                           <td style={{...s.td,fontSize:11,color:C.teal,fontFamily:"monospace"}}>{multi?"":o.warehouseCode}</td>
-                          <td style={{...s.td,fontFamily:"monospace",color:C.amber,fontWeight:700,paddingLeft:multi?24:undefined}}>{multi?<span style={{color:C.muted,fontSize:11}}>↳</span>:<div style={{display:"flex",alignItems:"center",gap:6}}>{o.status==="Scheduled"&&mayAdd&&<input type="checkbox" checked={!!sel[g.key]} onChange={e=>setSel(p=>({...p,[g.key]:e.target.checked}))} title="Select for batch receive"/>}<span>{o.containerNo}</span></div>}</td>
+                          <td style={{...s.td,fontFamily:"monospace",color:C.amber,fontWeight:700,paddingLeft:multi?24:undefined}}>{multi?<span style={{color:C.muted,fontSize:11}}>↳</span>:<div style={{display:"flex",alignItems:"center",gap:6}}>{o.status==="Scheduled"&&mayReceive&&<input type="checkbox" checked={!!sel[g.key]} onChange={e=>setSel(p=>({...p,[g.key]:e.target.checked}))} title="Select for batch receive"/>}<span>{o.containerNo}</span></div>}</td>
                           <td style={s.td}>{multi?"":<Tag label={o.cntrSize} color="blue"/>}</td>
                           <td style={{...s.td,fontSize:11}}>{ltTag(o.loadingType)}</td>
                           <td style={s.td}>{o.sku}<div style={{fontSize:10,color:C.muted}}>{o.description}</div></td>
@@ -790,17 +810,17 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                           <td style={s.td}>
                             <div style={{display:"flex",gap:4,flexWrap:"wrap",alignItems:"center"}}>
                               {o.status==="Draft"&&o.createdBy&&<Tag label={"✎ "+o.createdBy} color="slate"/>}
-                              {!multi&&o.status==="Draft"&&mayAdd&&<Btn sm v="success" onClick={()=>submitToWhs(o)}>Submit to WHS</Btn>}
-                              {!multi&&o.status==="Submitted"&&mayAdd&&<Btn sm v="primary" onClick={()=>confirmOrder(o)}>Confirm</Btn>}
-                              {!multi&&o.status==="Scheduled"&&mayAdd&&<Btn sm v="ghost" onClick={()=>unconfirmOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Confirm</Btn>}
-                              {!multi&&o.status==="Scheduled"&&mayAdd&&<Btn sm v="success" onClick={()=>openReceive([o])}>Receive</Btn>}
+                              {!multi&&o.status==="Draft"&&maySubmit&&<Btn sm v="success" onClick={()=>submitToWhs(o)}>Submit to WHS</Btn>}
+                              {!multi&&o.status==="Submitted"&&mayConfirm&&<Btn sm v="primary" onClick={()=>confirmOrder(o)}>Confirm</Btn>}
+                              {!multi&&o.status==="Scheduled"&&mayConfirm&&<Btn sm v="ghost" onClick={()=>unconfirmOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Confirm</Btn>}
+                              {!multi&&o.status==="Scheduled"&&mayReceive&&<Btn sm v="success" onClick={()=>openReceive([o])}>Receive</Btn>}
                               {!multi&&o.status==="Scheduled"&&<Btn sm v="ghost" onClick={()=>printPackingSlip([o])} style={{color:C.blue,borderColor:C.blue+"55"}}>Packing Slip</Btn>}
                               {!multi&&o.status==="Scheduled"&&<Btn sm v="ghost" onClick={()=>printPalletLabels([o])} style={{color:C.purple,borderColor:C.purple+"55"}}>Pallet Labels</Btn>}
-                              {mayEdit&&!hasRelatedOut(o)&&<Btn sm v="ghost" onClick={()=>{setForm(o);setModal("edit");}} style={{color:C.amber,borderColor:C.amber+"55"}}>Edit</Btn>}
-                              {!multi&&mayAdd&&<Btn sm v="ghost" onClick={()=>duplicateOrder(o)} style={{color:C.blue,borderColor:C.blue+"55"}}>Duplicate</Btn>}
+                              {mayEditAct&&!hasRelatedOut(o)&&<Btn sm v="ghost" onClick={()=>{setForm(o);setModal("edit");}} style={{color:C.amber,borderColor:C.amber+"55"}}>Edit</Btn>}
+                              {!multi&&mayCreate&&<Btn sm v="ghost" onClick={()=>duplicateOrder(o)} style={{color:C.blue,borderColor:C.blue+"55"}}>Duplicate</Btn>}
                               {o.status==="Received"&&o.ledgerId&&(()=>{const le=ledger.find(x=>x.id===o.ledgerId);if(!le)return null;const nF=(le.attachments||[]).length;const nC=getComments(le).length;return <Btn sm v="ghost" onClick={()=>setAttView({ledgerId:le.id,containerNo:le.containerNo,files:le.attachments||[],comment:le.comment})} style={{color:C.blue,borderColor:C.blue+"55"}}>Files &amp; Notes{nF?" 📎"+nF:""}{nC?" 💬"+nC:""}</Btn>;})()}
-                              {mayFull&&o.status==="Received"&&!hasRelatedOut(o)&&<Btn sm v="ghost" onClick={()=>unreceiveOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Recv</Btn>}
-                              {!multi&&mayFull&&o.status!=="Received"&&<Btn sm v="danger" onClick={()=>voidOrder(o)}>Void</Btn>}
+                              {mayReceive&&o.status==="Received"&&!hasRelatedOut(o)&&<Btn sm v="ghost" onClick={()=>unreceiveOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Recv</Btn>}
+                              {!multi&&mayVoid&&o.status!=="Received"&&<Btn sm v="danger" onClick={()=>voidOrder(o)}>Void</Btn>}
                               {hasRelatedOut(o)&&<Tag label="🔒 Has Outbound" color="orange"/>}
                             </div>
                           </td>
@@ -845,8 +865,8 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
                       <TI label="T2 PO# *" value={ln.ttsPo} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],ttsPo:e.target.value};return{...f,lines:a};})}/>
                       <TI label="SKU" value={ln.sku} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],sku:e.target.value};return{...f,lines:a};})}/>
                       <TI label="Description" value={ln.description} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],description:e.target.value};return{...f,lines:a};})}/>
-                      <TI label={needsPallets(ln.loadingType)?"Pallets *":"Pallets"} type="number" value={ln.plts} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],plts:e.target.value};return{...f,lines:a};})}/>
-                      <TI label="Units" type="number" value={ln.units} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],units:e.target.value};return{...f,lines:a};})}/>
+                      <TI label={needsPallets(ln.loadingType)?"Pallets *":"Pallets"} type="number" min="0" value={ln.plts} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],plts:e.target.value};return{...f,lines:a};})}/>
+                      <TI label={needsUnits(ln.loadingType)?"Units *":"Units"} type="number" min="0" value={ln.units} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],units:e.target.value};return{...f,lines:a};})}/>
                       <TI label="Reference" value={ln.reference} onChange={e=>setForm(f=>{const a=[...f.lines];a[idx]={...a[idx],reference:e.target.value};return{...f,lines:a};})}/>
                     </div>
                   </div>
@@ -861,8 +881,8 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
               <TS label="Loading Type" value={form.loadingType} onChange={e=>setForm(f=>({...f,loadingType:e.target.value}))}>{LOADING_TYPES.map(t=><option key={t}>{t}</option>)}</TS>
               <TI label="SKU" value={form.sku} onChange={e=>setForm(f=>({...f,sku:e.target.value}))}/>
               <TI label="Description" value={form.description} onChange={e=>setForm(f=>({...f,description:e.target.value}))}/>
-              <TI label="Pallets" type="number" value={form.plts} onChange={e=>setForm(f=>({...f,plts:e.target.value}))}/>
-              <TI label="Units" type="number" value={form.units} onChange={e=>setForm(f=>({...f,units:e.target.value}))}/>
+              <TI label={needsPallets(form.loadingType)?"Pallets *":"Pallets"} type="number" min="0" value={form.plts} onChange={e=>setForm(f=>({...f,plts:e.target.value}))}/>
+              <TI label={needsUnits(form.loadingType)?"Units *":"Units"} type="number" min="0" value={form.units} onChange={e=>setForm(f=>({...f,units:e.target.value}))}/>
               <TI label="Reference" value={form.reference} onChange={e=>setForm(f=>({...f,reference:e.target.value}))}/>
               <TI label="T2 PO# *" value={form.ttsPo} onChange={e=>setForm(f=>({...f,ttsPo:e.target.value}))}/>
             </div>
@@ -1022,10 +1042,13 @@ function Inbound({orders,setOrders,customers,warehouses,isAdmin,perm="full",logA
 }
 // OUTBOUND MODULE
 // ============================================================
-function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedger,isAdmin,perm="full",role,logActivity,invoices=[],templates=[],setTemplates}){
+function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedger,isAdmin,perm="full",actions,role,logActivity,invoices=[],templates=[],setTemplates}){
   const mayAdd=isAdmin||canAdd(perm);
   const mayEdit=isAdmin||canEdit(perm);
   const mayFull=isAdmin||canDelete(perm);
+  // Per-action privileges (fall back to the section level for older users)
+  const can=(k)=>canAct(isAdmin,actions,perm,k);
+  const mayCreate=can("create"),maySetFreight=can("setFreight"),mayShip=can("ship"),mayEditAct=can("edit"),mayVoid=can("void");
   const outTemplates=templates.filter(t=>t.type==="OUT");
   const[tplModal,setTplModal]=useState(false);
   const[shipModal,setShipModal]=useState(null);
@@ -1065,8 +1088,10 @@ function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedg
     shipToName:"",shipToAddress:"",shipToCityStateZip:"",attachments:[],customBOL:null};
   const[form,setForm]=useState(empty);
   const[showShipped,setShowShipped]=useState(false);
+  const[filterStatus,setFilterStatus]=useState(""); // "" = open (Submitted+Scheduled); or a specific status
 
-  const outbound=orders.filter(o=>o.type==="OUT"&&o.status!=="Cancelled"&&(showShipped?o.status==="Shipped":o.status!=="Shipped"));
+  const base=orders.filter(o=>o.type==="OUT"&&o.status!=="Cancelled");
+  const outbound=base.filter(o=>filterStatus?o.status===filterStatus:(showShipped?o.status==="Shipped":o.status!=="Shipped"));
   const filtered=outbound.filter(o=>
     (!filterWh||o.warehouseCode===filterWh)&&
     (!filterCust||o.customerId===filterCust)&&
@@ -1075,10 +1100,10 @@ function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedg
   const cust=(id)=>customers.find(c=>c.id===id);
   const carrier=(id)=>carriers.find(c=>c.id===id);
   const orderInvoiced=(o)=>invoices.some(inv=>inv.lines.some(l=>String(l.key||"").includes(o.id)));
-  const openOut=outbound.filter(o=>o.status!=="Shipped");
+  const openOut=base.filter(o=>o.status!=="Shipped");
   const totalOut=openOut.length;
-  const awaiting=openOut.filter(o=>o.status==="Submitted").length;
-  const scheduled=openOut.filter(o=>o.status==="Scheduled").length;
+  const awaiting=base.filter(o=>o.status==="Submitted").length;
+  const scheduled=base.filter(o=>o.status==="Scheduled").length;
 
   // available ledger lines for the selected customer (with balance > 0)
   const balOf=(l)=>{const o=(l.movements||[]).reduce((a,m)=>({p:a.p+(m.outPlts||0),u:a.u+(m.outUnits||0)}),{p:0,u:0});return {plts:l.inPlts-o.p,units:l.inUnits-o.u};};
@@ -1524,9 +1549,9 @@ function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedg
   return(
     <div style={{display:"flex",flexDirection:"column",gap:18}}>
       <div style={{display:"flex",gap:14,flexWrap:"wrap",alignItems:"stretch"}}>
-        <KPI label="Total Outbound" value={totalOut} color={C.blue}/>
-        <KPI label="Awaiting Confirm" value={awaiting} color={C.orange}/>
-        <KPI label="Scheduled" value={scheduled} color={C.amber}/>
+        <KPI label="Total Outbound" value={totalOut} color={C.blue} active={!filterStatus&&!showShipped} onClick={()=>{setFilterStatus("");setShowShipped(false);}}/>
+        <KPI label="Awaiting Confirm" value={awaiting} color={C.orange} active={filterStatus==="Submitted"} onClick={()=>setFilterStatus(filterStatus==="Submitted"?"":"Submitted")}/>
+        <KPI label="Scheduled" value={scheduled} color={C.amber} active={filterStatus==="Scheduled"} onClick={()=>setFilterStatus(filterStatus==="Scheduled"?"":"Scheduled")}/>
         <div style={{display:"flex",alignItems:"center",gap:8}}>
           <Btn v="default" onClick={printTickets} style={{color:C.blue,borderColor:C.blue+"55"}}>Print Picking Tickets ({Object.values(selPrint).filter(Boolean).length})</Btn>
         </div>
@@ -1536,16 +1561,22 @@ function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedg
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:12,padding:"16px 20px",borderBottom:`1px solid ${C.border}`}}>
           <div>
             <div style={{fontWeight:800,fontSize:16,color:C.white}}>Outbound Orders</div>
-            <div style={{fontSize:12,color:C.muted,marginTop:2}}>{showShipped?"Shipped only":"Submitted & Scheduled"}</div>
+            <div style={{fontSize:12,color:C.muted,marginTop:2}}>{filterStatus?filterStatus+" only":(showShipped?"Shipped only":"Submitted & Scheduled")}</div>
           </div>
           <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
-            {mayFull&&<label style={{display:"flex",alignItems:"center",gap:5,fontSize:12,color:showShipped?C.amber:C.muted,cursor:"pointer"}}><input type="checkbox" checked={showShipped} onChange={e=>setShowShipped(e.target.checked)}/>Show Shipped</label>}
+            <select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)} style={{...s.input,width:150,color:filterStatus?C.amber:C.muted}} title="Filter by status">
+              <option value="">{showShipped?"All Shipped":"All Open"}</option>
+              <option value="Submitted">Submitted (Awaiting Confirm)</option>
+              <option value="Scheduled">Scheduled</option>
+              <option value="Shipped">Shipped</option>
+            </select>
+            {mayFull&&!filterStatus&&<label style={{display:"flex",alignItems:"center",gap:5,fontSize:12,color:showShipped?C.amber:C.muted,cursor:"pointer"}}><input type="checkbox" checked={showShipped} onChange={e=>setShowShipped(e.target.checked)}/>Show Shipped</label>}
             <select value={filterWh} onChange={e=>setFilterWh(e.target.value)} style={{...s.input,width:160}}><option value="">All Warehouses</option>{warehouses.map(w=><option key={w.id} value={w.code}>{w.code}</option>)}</select>
             <select value={filterCust} onChange={e=>setFilterCust(e.target.value)} style={{...s.input,width:150}}><option value="">All Customers</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
             <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="SKU / Container / PO# / Ref" style={{...s.input,width:200}}/>
             <Btn sm v="ghost" onClick={()=>exportExcel("outbound.xls","Outbound",filtered.map(o=>({Submitted:o.submitted,ETD:o.etd,Customer:cust(o.customerId)?.name,Location:o.warehouseCode,Container:o.containerNo,SKU:o.sku,Plts:o.plts,Units:o.units,Reference:o.reference,Shipping:o.shipMode,Status:o.status})))} style={{color:C.green,borderColor:C.green+"55"}}>Export Excel</Btn>
-            {mayAdd&&<Btn sm v="ghost" onClick={()=>setTplModal(true)} style={{color:C.teal,borderColor:C.teal+"55"}}>Templates ({outTemplates.length})</Btn>}
-            {mayAdd&&<Btn sm v="primary" onClick={()=>{setForm(empty);setMultiMode(false);setPick({});setModal("add");}}>+ New Outbound</Btn>}
+            {mayCreate&&<Btn sm v="ghost" onClick={()=>setTplModal(true)} style={{color:C.teal,borderColor:C.teal+"55"}}>Templates ({outTemplates.length})</Btn>}
+            {mayCreate&&<Btn sm v="primary" onClick={()=>{setForm(empty);setMultiMode(false);setPick({});setModal("add");}}>+ New Outbound</Btn>}
           </div>
         </div>
         <div style={{overflowX:"auto"}}>
@@ -1569,18 +1600,18 @@ function Outbound({orders,setOrders,customers,warehouses,carriers,ledger,setLedg
                   <td style={s.td}>{stTag(o.status)}</td>
                   <td style={s.td}>
                     <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
-                      {o.status==="Submitted"&&isFreight&&<Btn sm v="primary" onClick={()=>openFreightConfirm(o)}>Set Freight + Confirm</Btn>}
+                      {o.status==="Submitted"&&isFreight&&maySetFreight&&<Btn sm v="primary" onClick={()=>openFreightConfirm(o)}>Set Freight + Confirm</Btn>}
                       {o.status==="Submitted"&&!isFreight&&<Tag label="Awaiting Freight Cost" color="orange"/>}
-                      {o.status==="Scheduled"&&mayAdd&&<Btn sm v="success" onClick={()=>openShip(o)}>Ship</Btn>}
-                      {o.status==="Scheduled"&&isFreight&&<Btn sm v="ghost" onClick={()=>openFreightConfirm(o)} style={{color:C.blue,borderColor:C.blue+"55"}}>Edit Freight</Btn>}
-                      {mayEdit&&!orderInvoiced(o)&&<Btn sm v="ghost" onClick={()=>{setForm({...o,origPlts:o.plts,origUnits:o.units});setModal("edit");}} style={{color:C.amber,borderColor:C.amber+"55"}}>Edit</Btn>}
-                      {mayAdd&&<Btn sm v="ghost" onClick={()=>duplicateOrder(o)} style={{color:C.blue,borderColor:C.blue+"55"}}>Duplicate</Btn>}
+                      {o.status==="Scheduled"&&mayShip&&<Btn sm v="success" onClick={()=>openShip(o)}>Ship</Btn>}
+                      {o.status==="Scheduled"&&isFreight&&maySetFreight&&<Btn sm v="ghost" onClick={()=>openFreightConfirm(o)} style={{color:C.blue,borderColor:C.blue+"55"}}>Edit Freight</Btn>}
+                      {mayEditAct&&!orderInvoiced(o)&&<Btn sm v="ghost" onClick={()=>{setForm({...o,origPlts:o.plts,origUnits:o.units});setModal("edit");}} style={{color:C.amber,borderColor:C.amber+"55"}}>Edit</Btn>}
+                      {mayCreate&&<Btn sm v="ghost" onClick={()=>duplicateOrder(o)} style={{color:C.blue,borderColor:C.blue+"55"}}>Duplicate</Btn>}
                       {o.customBOL
                         ?<Btn sm v="ghost" disabled title="A custom BOL is attached — open it from Files" style={{color:C.muted,borderColor:C.border,opacity:0.5,cursor:"not-allowed"}}>BOL 🔒</Btn>
                         :<Btn sm v="ghost" onClick={()=>printBOL(o)} style={{color:C.purple,borderColor:C.purple+"55"}}>BOL</Btn>}
-                      {mayAdd&&<Btn sm v="ghost" onClick={()=>setFileModal(o.id)} style={{color:C.blue,borderColor:C.blue+"55"}}>Files{((o.attachments&&o.attachments.length)||o.customBOL)?" ●":""}</Btn>}
-                      {mayFull&&o.status==="Shipped"&&!orderInvoiced(o)&&<Btn sm v="ghost" onClick={()=>unshipOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Ship</Btn>}
-                      {mayFull&&o.status!=="Shipped"&&!orderInvoiced(o)&&<Btn sm v="danger" onClick={()=>voidOrder(o)}>Void</Btn>}
+                      {mayCreate&&<Btn sm v="ghost" onClick={()=>setFileModal(o.id)} style={{color:C.blue,borderColor:C.blue+"55"}}>Files{((o.attachments&&o.attachments.length)||o.customBOL)?" ●":""}</Btn>}
+                      {mayShip&&o.status==="Shipped"&&!orderInvoiced(o)&&<Btn sm v="ghost" onClick={()=>unshipOrder(o)} style={{color:C.orange,borderColor:C.orange+"55"}}>Undo Ship</Btn>}
+                      {mayVoid&&o.status!=="Shipped"&&!orderInvoiced(o)&&<Btn sm v="danger" onClick={()=>voidOrder(o)}>Void</Btn>}
                       {orderInvoiced(o)&&<Tag label="🔒 Invoiced" color="purple"/>}
                     </div>
                   </td>
@@ -1987,7 +2018,9 @@ function InventoryLedger({ledger,setLedger,orders=[],customers,warehouses,isAdmi
     (!filterWh||l.warehouseCode===filterWh)&&
     (!filterCust||l.customerId===filterCust)&&
     (!search||[l.containerNo,l.sku,l.description].join(" ").toLowerCase().includes(search.toLowerCase()))&&
-    (!balanceOnly||balOf(l).units>0||balOf(l).plts>0)
+    // "Balance Only" hides a line only when BOTH its pallet and unit balance are 0
+    // (so an F2F line with 0 pallets but units on hand, or vice-versa, still shows).
+    (!balanceOnly||(Number(balOf(l).plts)||0)>0||(Number(balOf(l).units)||0)>0)
   );
 
   // KPIs
@@ -2583,6 +2616,10 @@ function UserMgmt({users,setUsers,warehouses=[],presence={},currentUsername=null
     setUsers(p=>p.filter(x=>x.id!==u.id));
   };
   const setPerm=(id,lvl)=>setForm(f=>({...f,permissions:{...(f.permissions||{}),[id]:lvl}}));
+  // Current value of one inbound/outbound action checkbox (explicit override, else derived from the level)
+  const actVal=(sec,key)=>{const a=form.actions&&form.actions[sec];if(a&&typeof a[key]==="boolean")return a[key];return actionFallback(key,(form.permissions||{})[sec]||"none");};
+  // Toggling materializes the whole section's action set so each flag is explicit from then on
+  const setActionPerm=(sec,key,val)=>setForm(f=>{const lvl=(f.permissions||{})[sec]||"none";const cur=(f.actions&&f.actions[sec])||Object.fromEntries(ACTION_DEFS[sec].map(([k])=>[k,actionFallback(k,lvl)]));return{...f,actions:{...(f.actions||{}),[sec]:{...cur,[key]:val}}};});
   const toggleWh=(code)=>setForm(f=>({...f,allowedWarehouses:(f.allowedWarehouses||[]).includes(code)?f.allowedWarehouses.filter(x=>x!==code):[...(f.allowedWarehouses||[]),code]}));
   const roleTag=(r)=>({admin:["Admin","amber"],warehouse:["Warehouse","teal"]}[r]||["Staff","blue"]);
   const permCount=(u)=>u.role==="admin"?"All":Object.values(u.permissions||{}).filter(v=>v&&v!=="none").length+" sections";
@@ -2650,6 +2687,23 @@ function UserMgmt({users,setUsers,warehouses=[],presence={},currentUsername=null
               <div style={{fontSize:11,color:C.muted,marginBottom:14,lineHeight:1.6}}>
                 <strong>View Only</strong> = can see, no changes · <strong>Add Only</strong> = create new + workflow actions · <strong>Add &amp; Edit</strong> = also edit records · <strong>Full Access</strong> = also void/delete.
               </div>
+              {["inbound","outbound"].map(sec=>{
+                const lvl=(form.permissions||{})[sec]||"none";
+                if(!canView(lvl))return null; // only when the user can see that tab
+                const label=sec==="inbound"?"Inbound":"Outbound";
+                return(
+                  <div key={sec} style={{marginBottom:14,border:`1px solid ${C.border}`,borderRadius:8,background:C.bg,padding:"10px 14px"}}>
+                    <div style={{fontSize:12,fontWeight:700,color:C.amber,marginBottom:8}}>{label} — allowed actions <span style={{color:C.muted,fontWeight:400}}>(tick exactly what this user may do)</span></div>
+                    <div style={{display:"flex",flexWrap:"wrap",gap:"8px 18px"}}>
+                      {ACTION_DEFS[sec].map(([key,lab])=>(
+                        <label key={key} style={{display:"flex",alignItems:"center",gap:6,fontSize:12.5,cursor:"pointer",color:actVal(sec,key)?C.white:C.muted}}>
+                          <input type="checkbox" checked={actVal(sec,key)} onChange={e=>setActionPerm(sec,key,e.target.checked)}/>{lab}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
               <div style={s.sec}>Warehouse Locations {form.role==="warehouse"?"(user sees only these)":"(blank = all)"}</div>
               <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginBottom:16}}>
                 {warehouses.filter(w=>w.active).map(w=>(
@@ -3183,7 +3237,7 @@ function Login({onStaff,onCustomer,customers,users,adminPass}){
     if(u==="Marie"&&p===adminPass){onStaff({name:"Marie",role:"admin",username:"Marie"});return;}
     // staff
     const staff=users.find(x=>x.username===u&&x.password===p&&x.active);
-    if(staff){onStaff({name:staff.name,role:staff.role,username:staff.username,permissions:staff.permissions||{},allowedWarehouses:staff.allowedWarehouses||[]});return;}
+    if(staff){onStaff({name:staff.name,role:staff.role,username:staff.username,permissions:staff.permissions||{},actions:staff.actions||{},allowedWarehouses:staff.allowedWarehouses||[]});return;}
     // customer
     const c=customers.find(x=>x.portalUser===u&&x.portalPass===p&&x.status==="Active");
     if(c){onCustomer(c);return;}
@@ -3562,8 +3616,8 @@ function WMSApp({initial, onSave, cloudStatus, onReload}){
           <div style={{...s.card,textAlign:"center",padding:"50px",color:C.muted}}>You don't have access to this section. Contact your administrator.</div>
         )}
         {tab==="dashboard"&&canView(permOf("dashboard"))&&<Dashboard orders={scopedOrders} ledger={scopedLedger} customers={customers} invoices={invoices} activity={activity} warehouses={scopedWarehouses} setTab={setTab}/>}
-        {tab==="inbound"&&canView(permOf("inbound"))&&<Inbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} isAdmin={isAdmin} perm={permOf("inbound")} logActivity={logActivity} setLedger={setLedger} ledger={scopedLedger} invoices={invoices} templates={templates} setTemplates={setTemplates} currentUser={session.name||session.username}/>}
-        {tab==="outbound"&&canView(permOf("outbound"))&&<Outbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} carriers={carriers} ledger={scopedLedger} setLedger={setLedger} isAdmin={isAdmin} perm={permOf("outbound")} role={session.role} logActivity={logActivity} invoices={invoices} templates={templates} setTemplates={setTemplates}/>}
+        {tab==="inbound"&&canView(permOf("inbound"))&&<Inbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} isAdmin={isAdmin} perm={permOf("inbound")} actions={session.actions&&session.actions.inbound} logActivity={logActivity} setLedger={setLedger} ledger={scopedLedger} invoices={invoices} templates={templates} setTemplates={setTemplates} currentUser={session.name||session.username}/>}
+        {tab==="outbound"&&canView(permOf("outbound"))&&<Outbound orders={scopedOrders} setOrders={setOrders} customers={customers} warehouses={scopedWarehouses} carriers={carriers} ledger={scopedLedger} setLedger={setLedger} isAdmin={isAdmin} perm={permOf("outbound")} actions={session.actions&&session.actions.outbound} role={session.role} logActivity={logActivity} invoices={invoices} templates={templates} setTemplates={setTemplates}/>}
         {tab==="history"&&canView(permOf("history"))&&<History orders={scopedOrders} customers={customers} warehouses={scopedWarehouses}/>}
         {tab==="inventory"&&canView(permOf("inventory"))&&<InventoryLedger ledger={scopedLedger} setLedger={setLedger} orders={orders} customers={customers} warehouses={scopedWarehouses} isAdmin={isAdmin} perm={permOf("inventory")} logActivity={logActivity}/>}
         {tab==="activity"&&canView(permOf("activity"))&&<ActivityLog activity={activity} customers={customers} warehouses={scopedWarehouses}/>}
